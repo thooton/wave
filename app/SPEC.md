@@ -42,6 +42,12 @@ and gaps are not focus stops.
   packages, a blue arrow marks updates, and incompatible packages are dimmed.
 - **Details**: icon, name, author and the selected Get, Update or Open action.
   Show compatibility and reboot notes, then the description and Information.
+  Each fact is said once. With no action, the header says **Installed**; a
+  package turned off or waiting for a reboot has no state word there, and its
+  first note says it in its Installed row's words (**Disabled: boot failed**,
+  **Starts after a reboot**). A mod notes **Requires a reboot** unless it is
+  already waiting for one. An update that can't be installed says which
+  version and why in one note.
   A description is plain text, line breaks kept; a Markdown table in it (a
   pipe line, a `| --- | ---: |` delimiter line, then pipe rows) is drawn as a
   table, with the text around it plain as before.

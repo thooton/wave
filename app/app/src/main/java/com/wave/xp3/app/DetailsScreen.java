@@ -18,8 +18,8 @@ import java.util.Collections;
 
 /**
  * A package's details: the header with its icon, name, author and the
- * capsule; lines for what to know (a mod needs a reboot,
- * why it can't be installed); the description; What's New; Information.
+ * capsule; lines for what to know, each said once (it waits for a reboot,
+ * a mod needs a reboot, why it can't be installed); the description; What's New; Information.
  *
  * The action (Get, Update, Open) is the page's one focus stop, so it is drawn
  * selected and OK presses it wherever the page is scrolled; Up/Down scroll the page. Remove
@@ -103,17 +103,18 @@ final class DetailsScreen extends Screen {
         capLine.setGravity(android.view.Gravity.CENTER_VERTICAL);
         String word = word(p);
         boolean greyed = greyed(p);
+        // Turned off or waiting for a reboot, a package has no word here: its first note says so.
+        String state = word == null ? stateWord(p) : null;
         if (word != null) {
             capLine.addView(Kit.capsule(app, word, !greyed, greyed));
-        } else if (p.state != State.NONE) {
-            TextView done = Look.text(app, Pages.shownWord(stateWord(p)), 13, Look.MUTED, Look.MEDIUM);
+        } else if (state != null) {
+            TextView done = Look.text(app, Pages.shownWord(state), 13, Look.MUTED, Look.MEDIUM);
             done.setPadding(0, Kit.dp(app, 7), 0, Kit.dp(app, 7));
             capLine.addView(done);
         }
         TextView after = Kit.line(app, afterText(p, d), 12, Look.MUTED);
         LinearLayout.LayoutParams al = Kit.wrap();
-        al.leftMargin = Kit.dp(app, word != null ? 10 : 0);
-        if (word == null && p.state != State.NONE) al.leftMargin = Kit.dp(app, 6);
+        al.leftMargin = Kit.dp(app, word != null ? 10 : state != null ? 6 : 0);
         capLine.addView(after, al);
         LinearLayout.LayoutParams cl = Kit.wrap();
         cl.topMargin = Kit.dp(app, 1);
@@ -126,7 +127,7 @@ final class DetailsScreen extends Screen {
 
         // What to know.
         // A newer format is said once, as a note (its reason is the same words), and points at Wave's own update when there is one.
-        for (Pages.Note note : Pages.notes(p, d, app.waveUpdate() != null)) {
+        for (Pages.Note note : Pages.notes(p, d, app.waveUpdate() != null, p.state == State.OFF && Rows.bootFailed(app, p.id))) {
             column.addView(line(glyph(note.icon), Look.color(note.iconTone), note.text, Look.color(note.textTone)));
         }
 

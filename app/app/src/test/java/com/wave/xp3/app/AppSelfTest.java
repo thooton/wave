@@ -492,28 +492,42 @@ public final class AppSelfTest {
 
     private static void details(Check check) {
         Pkg none = pkg("a", State.NONE), update = pkg("a", State.UPDATE), installed = pkg("a", State.INSTALLED);
-        check.same("a plain package has no notes", "[]", Pages.notes(none, detail(none), false).toString());
+        check.same("a plain package has no notes", "[]", Pages.notes(none, detail(none), false, false).toString());
 
         // A package that needs a newer Wave says so once, and points at Wave's update when there is one.
         Pkg newer = needsNewerWave(none);
-        check.same("needs a newer Wave", "[INFO:Needs a newer Wave]", Pages.notes(newer, detail(newer), false).toString());
-        check.same("and Wave's update is on offer", "[INFO:Update Wave to install this]", Pages.notes(newer, detail(newer), true).toString());
-        check.same("the reason isn't repeated as a second warning", 1, Pages.notes(newer, detail(newer), true).size());
+        check.same("needs a newer Wave", "[INFO:Needs a newer Wave]", Pages.notes(newer, detail(newer), false, false).toString());
+        check.same("and Wave's update is on offer", "[INFO:Update Wave to install this]", Pages.notes(newer, detail(newer), true, false).toString());
+        check.same("the reason isn't repeated as a second warning", 1, Pages.notes(newer, detail(newer), true, false).size());
         Pkg other = unfit(none);
-        check.same("another reason is the warning", "[WARN:Not compatible with this model]", Pages.notes(other, detail(other), true).toString());
-        check.same("the warning is red text with an orange icon", Pages.Tone.RED, Pages.notes(other, detail(other), true).get(0).textTone);
-        check.same("update that doesn't fit", "[WARN:Not compatible with this model, INFO:Version 2.0 can't be installed here]",
-            Pages.notes(unfit(update), detail(unfit(update)), false).toString());
-        check.same("update that needs a newer Wave", "[INFO:Update Wave to install this, INFO:Version 2.0 can't be installed here]",
-            Pages.notes(needsNewerWave(update), detail(needsNewerWave(update)), true).toString());
-        check.same("a mod needs a reboot", "[REBOOT:Requires a reboot]", Pages.notes(module(none), detail(module(none)), false).toString());
-        check.same("a mod turned off", "[REBOOT:Requires a reboot, WARN:Disabled: boot failed]",
-            Pages.notes(module(pkg("a", State.OFF)), detail(module(pkg("a", State.OFF))), false).toString());
-        check.same("waiting to install", "[REBOOT:Starts after a reboot]", Pages.notes(pkg("a", State.PENDING_INSTALL), detail(pkg("a", State.PENDING_INSTALL)), false).toString());
-        check.same("waiting to be removed", "[REBOOT:Removed after a reboot]", Pages.notes(pkg("a", State.PENDING_REMOVAL), detail(pkg("a", State.PENDING_REMOVAL)), false).toString());
+        check.same("another reason is the warning", "[WARN:Not compatible with this model]", Pages.notes(other, detail(other), true, false).toString());
+        check.same("the warning is red text with an orange icon", Pages.Tone.RED, Pages.notes(other, detail(other), true, false).get(0).textTone);
+        check.same("an update that doesn't fit says which version and why, once", "[WARN:Version 2.0: not compatible with this model]",
+            Pages.notes(unfit(update), detail(unfit(update)), false, false).toString());
+        check.same("an update that needs a newer Wave, Wave's update on offer", "[INFO:Update Wave to get version 2.0]",
+            Pages.notes(needsNewerWave(update), detail(needsNewerWave(update)), true, false).toString());
+        check.same("an update that needs a newer Wave, none on offer", "[INFO:Version 2.0: needs a newer Wave]",
+            Pages.notes(needsNewerWave(update), detail(needsNewerWave(update)), false, false).toString());
+        check.same("a mod needs a reboot", "[REBOOT:Requires a reboot]", Pages.notes(module(none), detail(module(none)), false, false).toString());
+        check.same("an installed mod too", "[REBOOT:Requires a reboot]", Pages.notes(module(installed), detail(module(installed)), false, false).toString());
+        Pkg off = module(pkg("a", State.OFF));
+        check.same("a mod the watchdog turned off: that first", "[WARN:Disabled: boot failed, REBOOT:Requires a reboot]",
+            Pages.notes(off, detail(off), false, true).toString());
+        check.same("a mod turned off by the user or safe mode isn't said to have failed", "[WARN:Disabled, REBOOT:Requires a reboot]",
+            Pages.notes(off, detail(off), false, false).toString());
+        check.same("waiting to install", "[REBOOT:Starts after a reboot]", Pages.notes(pkg("a", State.PENDING_INSTALL), detail(pkg("a", State.PENDING_INSTALL)), false, false).toString());
+        check.same("waiting to be removed", "[REBOOT:Removed after a reboot]", Pages.notes(pkg("a", State.PENDING_REMOVAL), detail(pkg("a", State.PENDING_REMOVAL)), false, false).toString());
+        // The page as reported: a waiting mod says it starts after a reboot, not also that it needs one.
+        Pkg waitingMod = module(pkg("a", State.PENDING_INSTALL)), leavingMod = module(pkg("a", State.PENDING_REMOVAL));
+        Detail untested = detail(waitingMod, "Long.", "Me", 0, Collections.emptyList(), Collections.emptyList(), Collections.emptyList(), true);
+        check.same("a waiting mod: the reboot once", "[REBOOT:Starts after a reboot, INFO:Not tested on this firmware]",
+            Pages.notes(waitingMod, untested, false, false).toString());
+        check.same("a mod waiting to be removed: the reboot once", "[REBOOT:Removed after a reboot]",
+            Pages.notes(leavingMod, detail(leavingMod), false, false).toString());
+        check.same("a waiting mod has no state word to repeat it", null, Pages.stateWord(waitingMod));
         Detail rich = detail(none, "Long.", "Me", 0, Collections.emptyList(), Collections.emptyList(), Arrays.asList("Old Messages", "Older"), true);
         check.same("replacement metadata is hidden but the firmware note remains", "[INFO:Not tested on this firmware]",
-            Pages.notes(none, rich, false).toString());
+            Pages.notes(none, rich, false, false).toString());
 
         check.same("byline: the author", "An Author", Pages.byline(none, detail(none)));
         check.same("byline: the source when there is no author", "Source", Pages.byline(none, detail(none, "", "", 0, Collections.emptyList(), Collections.emptyList(), Collections.emptyList(), false)));
@@ -524,9 +538,10 @@ public final class AppSelfTest {
 
         check.same("state word", "INSTALLED", Pages.stateWord(installed));
         check.same("state word: newer", "INSTALLED", Pages.stateWord(pkg("a", State.NEWER)));
-        check.same("state word: off", "DISABLED", Pages.stateWord(pkg("a", State.OFF)));
-        check.same("state word: pending", "AFTER REBOOT", Pages.stateWord(pkg("a", State.PENDING_INSTALL)));
-        check.same("state word: pending removal", "AFTER REBOOT", Pages.stateWord(pkg("a", State.PENDING_REMOVAL)));
+        check.same("state word: none when off (the note says it)", null, Pages.stateWord(pkg("a", State.OFF)));
+        check.same("state word: none when pending", null, Pages.stateWord(pkg("a", State.PENDING_INSTALL)));
+        check.same("state word: none when pending removal", null, Pages.stateWord(pkg("a", State.PENDING_REMOVAL)));
+        check.same("state word: none when not installed", null, Pages.stateWord(none));
         check.same("after: the size to get", "48 KB", Pages.afterText(none, detail(none)));
         check.same("after: no size, the version", "Version 2.0", Pages.afterText(none, detail(none, "", "", 0, Collections.emptyList(), Collections.emptyList(), Collections.emptyList(), false)));
         check.same("after: an update's change", "1.0 → 2.0", Pages.afterText(update, detail(update)));
@@ -603,7 +618,7 @@ public final class AppSelfTest {
         check.same("confirm: no reboot, no note", null, Pages.confirmNote(one));
         check.ok("confirm: an empty plan is not a removal", !Pages.confirmDestroys(new PlanView(Collections.<PlanItem>emptyList(), 0, false, null)));
         check.same("words: as shown", "Get", Pages.shownWord("GET"));
-        check.same("words: each word", "After Reboot", Pages.shownWord("AFTER REBOOT"));
+        check.same("words: each word", "Reboot Now", Pages.shownWord("REBOOT NOW"));
         check.same("words: Reboot Now is left alone", "Reboot Now", Pages.shownWord("Reboot Now"));
         PlanView mixed = new PlanView(Arrays.asList(item(a, null, WaveData.Action.GET), item(c, null, WaveData.Action.REMOVE)), 0, false, null);
         check.same("plan splits installs from removals", 1, mixed.install.size());

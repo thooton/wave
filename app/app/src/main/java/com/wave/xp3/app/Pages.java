@@ -212,27 +212,41 @@ final class Pages {
     }
 
     /**
-     * What to know about a package, in order. A newer format is said once (its
-     * reason is the same words) and points at Wave's own update when a source
-     * offers one.
+     * What to know about a package, in order, each fact once. A package that is
+     * turned off or waits for a reboot says so first, in the words of its
+     * Installed row; the header then has no state word (see {@link #stateWord}),
+     * and a waiting mod doesn't add that it needs a reboot. A newer format is
+     * said once (its reason is the same words) and points at Wave's own update
+     * when a source offers one; an update that can't be installed says which
+     * version and why in one line. {@code bootFailed}: the watchdog turned it
+     * off, rather than the user or safe mode.
      */
-    static List<Note> notes(Pkg p, Detail d, boolean waveUpdateOffered) {
+    static List<Note> notes(Pkg p, Detail d, boolean waveUpdateOffered, boolean bootFailed) {
         List<Note> notes = new ArrayList<>();
-        if (p.unfitReason != null && !p.needsNewerWave) notes.add(new Note(Icon.WARN, Tone.ORANGE, p.unfitReason, Tone.RED));
-        if (p.needsNewerWave) {
-            notes.add(new Note(Icon.INFO, Tone.MUTED, waveUpdateOffered ? "Update Wave to install this" : "Needs a newer Wave", Tone.TEXT));
-        }
-        if (p.state == State.UPDATE && Actions.unfit(p)) {
-            notes.add(new Note(Icon.INFO, Tone.MUTED, "Version " + p.version + " can't be installed here", Tone.TEXT));
-        }
-        if (p.isModule) notes.add(new Note(Icon.REBOOT, Tone.BLUE, "Requires a reboot", Tone.TEXT));
         if (p.state == State.OFF) {
-            notes.add(new Note(Icon.WARN, Tone.ORANGE, "Disabled: boot failed", Tone.RED));
+            notes.add(new Note(Icon.WARN, Tone.ORANGE, installedLine(p, bootFailed).text, Tone.RED));
         }
-        if (p.state == State.PENDING_INSTALL) notes.add(new Note(Icon.REBOOT, Tone.BLUE, "Starts after a reboot", Tone.TEXT));
-        if (p.state == State.PENDING_REMOVAL) notes.add(new Note(Icon.REBOOT, Tone.BLUE, "Removed after a reboot", Tone.TEXT));
+        if (p.state == State.PENDING_INSTALL || p.state == State.PENDING_REMOVAL) {
+            notes.add(new Note(Icon.REBOOT, Tone.BLUE, installedLine(p, false).text, Tone.TEXT));
+        }
+        boolean update = p.state == State.UPDATE;
+        String version = "Version " + p.version;
+        if (p.needsNewerWave) {
+            String text = update ? (waveUpdateOffered ? "Update Wave to get version " + p.version : version + ": needs a newer Wave")
+                : (waveUpdateOffered ? "Update Wave to install this" : "Needs a newer Wave");
+            notes.add(new Note(Icon.INFO, Tone.MUTED, text, Tone.TEXT));
+        } else if (p.unfitReason != null) {
+            notes.add(new Note(Icon.WARN, Tone.ORANGE, update ? version + ": " + lowerFirst(p.unfitReason) : p.unfitReason, Tone.RED));
+        }
+        if (p.isModule && p.state != State.PENDING_INSTALL && p.state != State.PENDING_REMOVAL) {
+            notes.add(new Note(Icon.REBOOT, Tone.BLUE, "Requires a reboot", Tone.TEXT));
+        }
         if (d.firmwareNote) notes.add(new Note(Icon.INFO, Tone.MUTED, "Not tested on this firmware", Tone.TEXT));
         return notes;
+    }
+
+    private static String lowerFirst(String s) {
+        return s.isEmpty() ? s : Character.toLowerCase(s.charAt(0)) + s.substring(1);
     }
 
     /** The line under the name: the author, else the source; none for a package kept by a receipt. */
@@ -240,16 +254,19 @@ final class Pages {
         return !empty(d.author) ? d.author : !empty(p.sourceName) ? p.sourceName : null;
     }
 
-    /** The word beside the capsule when there is none ("INSTALLED", "DISABLED"). */
+    /**
+     * The word in place of a capsule when there is none ("INSTALLED"), or null.
+     * Not for a package that isn't on the phone, nor for one turned off or
+     * waiting for a reboot: its first note says that (see {@link #notes}).
+     */
     static String stateWord(Pkg p) {
         switch (p.state) {
-            case OFF:
-                return "DISABLED";
-            case PENDING_INSTALL:
-            case PENDING_REMOVAL:
-                return "AFTER REBOOT";
-            default:
+            case INSTALLED:
+            case NEWER:
+            case UPDATE:
                 return "INSTALLED";
+            default:
+                return null;
         }
     }
 
@@ -394,8 +411,8 @@ final class Pages {
     // ------------------------------------------------------------------ Confirm and queue
 
     /**
-     * An action's word as the screen shows it: "GET" is "Get", "AFTER REBOOT"
-     * is "After Reboot". The words themselves (Actions, stateWord) stay in
+     * An action's word as the screen shows it: "GET" is "Get", "INSTALLED"
+     * is "Installed". The words themselves (Actions, stateWord) stay in
      * capitals, as the tests and menus know them.
      */
     static String shownWord(String word) {
