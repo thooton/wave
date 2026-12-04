@@ -19,6 +19,9 @@ import java.util.List;
 final class InstalledScreen extends Screen {
 
 
+    /** Set by Refresh: the list goes back to the top once the refresh has landed. */
+    private boolean resetScroll;
+
     InstalledScreen(WaveActivity app) {
         super(app);
     }
@@ -83,6 +86,10 @@ final class InstalledScreen extends Screen {
         }
         feed.add(Kit.gap(app, 6));
         feed.restore(mark, null);
+        if (resetScroll && !Pages.anyRefreshing(s)) {
+            resetScroll = false;
+            feed.toTop();
+        }
     }
 
     @Override
@@ -105,6 +112,7 @@ final class InstalledScreen extends Screen {
         if (updates > 1) menu.add("Update All (" + updates + ")", this::updateAll);
         if (!app.snapshot.rebootPending.isEmpty()) menu.add("Reboot", app::askReboot);
         menu.add("Refresh", () -> {
+            resetScroll = true;
             app.data.recheckPhone();
             app.data.refreshAll();
         });

@@ -320,6 +320,14 @@ final class Feed {
         if (at >= 0) place(at, -1);
     }
 
+    /** Scrolls to the first line; the focus, if the list has it, moves to the first stop. */
+    void toTop() {
+        if (shown.isEmpty()) return;
+        int at = firstStop();
+        if (at >= 0 && list.hasFocus()) place(at, -1);
+        else showFrom(0, 0);
+    }
+
     boolean hasStops() {
         return firstStop() >= 0;
     }

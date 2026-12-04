@@ -62,7 +62,7 @@ and gaps are not focus stops.
 - **Installed**: a **Queue** row (**N changes**) while changes are queued, then Updates, then
   Up to Date. The tab badge counts updates, or says **Q'd** while changes are
   queued, as Cydia's does. **Update All** is menu-only and appears for
-  multiple updates. OK, on its release, presses a row's action even when the
+  multiple updates. **Refresh** (menu) scrolls the list back to the top, and the focus with it, once the refresh lands, so new updates show. OK, on its release, presses a row's action even when the
   list was redrawn while it was held; mod rows, Wave's own row and turned-off
   mods open Details.
 - **Search**: the field starts focused and says **Search for packages** when
