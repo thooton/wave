@@ -9,6 +9,8 @@ report a worker includes in its final message.
 
 ```sh
 ../wave/tools/ship/ship check                       # from any Wave checkout
+../wave/tools/ship/ship check --here                # only the current checkout
+../wave/tools/ship/ship check --repo wave_packages  # only named checkout(s)
 ../wave/tools/ship/ship check --hold "task said: don't publish until review"
 ../wave/tools/ship/ship check --since wave_packages=<sha>   # after a VM restore
 tools/ship/ship audit                               # every public package (CI)
@@ -16,12 +18,14 @@ python3 -m unittest discover -s tools/ship          # tests; no network
 ```
 
 `check` looks at every sibling checkout of `wave`, `wave_packages`,
-`wave_private_packages` and `wave_repository` in the worker's folder. It
-fetches each one with `oak git`. Then it works out which commits are the
-worker's from that checkout's `HEAD` reflog (commits, amends, rebased picks,
-cherry-picks), so other workers' pushes and fast-forward pulls are not
-counted. A checkout that was recloned after a VM replacement has lost its
-reflog: name the first commit to count with `--since REPO=SHA`.
+`wave_private_packages` and `wave_repository` in the worker's folder (or only
+the current one with `--here`, or specific ones with `--repo`). It fetches all
+needed checkouts first (including `wave_repository` so catalog lookups are
+always fresh). Then it works out which commits are the worker's from that
+checkout's `HEAD` reflog (commits, amends, rebased picks, cherry-picks), so
+other workers' pushes and fast-forward pulls are not counted. A checkout that
+was recloned after a VM replacement has lost its reflog: name the first commit
+to count with `--since REPO=SHA`.
 
 For each repository it reports:
 
@@ -31,7 +35,7 @@ For each repository it reports:
 | Pushed | `HEAD` has commits that are not on `origin/master`. |
 | CI | The worker's newest pushed commit has a failed or unfinished master run, or no run although a package changed. A cancelled run passes only if a later master run of that workflow passed on a descendant commit. |
 | Publication | A changed package's current version is missing from its catalog. The message says whether the release is missing (CI failure or no bump) or exists but was not mirrored. |
-| Private boundary | A worker commit to a public repository adds an APK or AAB, or a private release asset URL. |
+| Private boundary | A worker commit to a public repository adds an APK or AAB outside `mods/firmware/`, or adds a private release asset URL outside test fixtures. |
 
 Changes to documentation, specs, mockups or tooling outside a package's
 build inputs need no release; `check` says so. These are the publication

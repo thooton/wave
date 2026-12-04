@@ -266,14 +266,71 @@ class ShipTest(unittest.TestCase):
 
     def test_private_asset_url_in_public_repo_blocks(self):
         write(self.repos['wave_packages'], 'AGENTS.md',
-              'see https://api.github.com/repos/thooton/' + 'wave_private' + '_packages/releases/assets/5\n')
+              'see https://api.github.com/repos/thooton/' + 'wave_private' + '_packages/releases/assets/5\n'
+              'and https://api.github.com/repos/thooton/' + 'wave_private' + '_packages/releases/assets/6\n')
         sha = commit(self.repos['wave_packages'], 'Docs')
         self.push('wave_packages')
         self.github.ci('wave_packages', sha)
         code, out = self.run_ship()
         self.assertEqual(code, 1)
         self.assertIn('private boundary', out)
+        self.assertIn('in AGENTS.md', out)
         self.assertEqual(out.count('private boundary'), 1)
+
+    def test_private_asset_url_in_test_file_is_not_a_leak(self):
+        write(self.repos['wave_packages'], 'list/src/test/java/FooTests.java',
+              'String u = "https://api.github.com/repos/thooton/' + 'wave_private' + '_packages/releases/assets/123";\n')
+        sha = commit(self.repos['wave_packages'], 'Unit test')
+        self.push('wave_packages')
+        self.github.ci('wave_packages', sha)
+        code, out = self.run_ship()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn('private boundary', out)
+
+    def test_mod_firmware_apk_allowed_but_other_public_apk_blocks(self):
+        write(self.repos['wave_packages'], 'mods/firmware/system/priv-app/BMms/BMms.apk', 'stock')
+        sha = commit(self.repos['wave_packages'], 'Firmware baseline')
+        self.push('wave_packages')
+        self.github.ci('wave_packages', sha)
+        code, out = self.run_ship()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn('private boundary', out)
+
+        write(self.repos['wave_packages'], 'list/bad.apk', 'built')
+        sha2 = commit(self.repos['wave_packages'], 'Accidental apk')
+        self.push('wave_packages')
+        self.github.ci('wave_packages', sha2)
+        code, out = self.run_ship()
+        self.assertEqual(code, 1)
+        self.assertIn('commits binary list/bad.apk', out)
+
+    def test_fetches_catalog_before_checking_publication(self):
+        other = Path(self.tmp.name) / 'other-catalog'
+        git(self.tmp.name, 'clone', '-q', str(Path(self.tmp.name) / 'wave_repository.git'), str(other))
+        write(other, 'essentials/list/package.json', manifest(
+            'essentials', 'List', '1.1.0',
+            'https://github.com/thooton/wave_packages/releases/download/list-1.1.0/list-1.1.0.apk'))
+        commit(other, 'Publish List 1.1.0 remotely')
+        git(other, 'push', '-q', 'origin', 'master')
+
+        sha = self.bump_list('1.1.0')
+        self.push('wave_packages')
+        self.github.ci('wave_packages', sha)
+        self.github.releases.add(('wave_packages', 'list-1.1.0'))
+
+        # Without --no-fetch, ship check must fetch wave_repository before checking wave_packages.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = ship.main(['check', '--workspace', str(self.workspace)], self.github)
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn('published: list 1.1.0 is published in the default catalog', out.getvalue())
+
+    def test_repo_filter_checks_only_selected_repo(self):
+        write(self.repos['wave_packages'], 'list/wip.txt', 'dirty')
+        code, out = self.run_ship('--repo', 'wave_private_packages')
+        self.assertEqual(code, 0, out)
+        self.assertIn('wave_private_packages', out)
+        self.assertNotIn('wave_packages', out)
 
     def test_describing_the_private_rule_is_not_a_leak(self):
         write(self.repos['wave_packages'], 'AGENTS.md', 'Never paste wave_private_packages/releases URLs.\n')

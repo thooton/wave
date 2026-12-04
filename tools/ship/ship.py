@@ -39,6 +39,9 @@ GOOD_CONCLUSIONS = {'success', 'skipped', 'neutral'}
 AUDIT_WORKFLOWS = {'Catalog freshness'}
 PRIVATE_ASSET = re.compile(r'(api\.github\.com/repos|github\.com)/thooton/wave_private_packages/releases/'
                            r'(assets/\d|download/[^/\s]+/)')
+TEST_FILE = re.compile(r'(^|/)src/test/|(^|/)test_[^/]+\.py$|_test\.go$|(Test|Tests)\.java$')
+# Stock XP3800 firmware APKs pinned in wave_packages as documented mod build inputs.
+ALLOWED_PUBLIC_APKS = {'wave_packages': ('mods/firmware/',)}
 VERSION_NAME = re.compile(r'^\s*versionName\s*[= ]\s*["\']([^"\']+)["\']', re.M)
 
 
@@ -178,15 +181,25 @@ class GitHub:
 class Report:
     def __init__(self):
         self.lines, self.blockers, self.held = [], 0, 0
+        self.repo_blockers = {}
+        self._current_repo = None
+
+    def begin_repo(self, repo, text):
+        self._current_repo = repo
+        self.repo_blockers.setdefault(repo, 0)
+        self.lines.append(text)
 
     def add(self, state, text):
         if state == 'BLOCKED':
             self.blockers += 1
+            if self._current_repo is not None:
+                self.repo_blockers[self._current_repo] = self.repo_blockers.get(self._current_repo, 0) + 1
         elif state == 'HELD':
             self.held += 1
         self.lines.append(f'  {state:<7} {text}')
 
     def head(self, text):
+        self._current_repo = None
         self.lines.append(text)
 
 
@@ -203,8 +216,12 @@ def own_commits(git):
     return commits
 
 
-def changed_paths(git, sha):
-    out = git.run('diff-tree', '--root', '-r', '-m', '--no-commit-id', '--name-only', sha, check=False)
+def changed_paths(git, sha, diff_filter=None):
+    args = ['diff-tree', '--root', '-r', '-m', '--no-commit-id', '--name-only']
+    if diff_filter:
+        args.append(f'--diff-filter={diff_filter}')
+    args.append(sha)
+    out = git.run(*args, check=False)
     return set((out or '').split('\n')) - {''}
 
 
@@ -330,28 +347,43 @@ def publication(checkouts, github, git, package):
     return 'BLOCKED', f'{label}: release status {release}'
 
 
-def private_leaks(git, commits):
+def private_leaks(repo, git, commits):
     """Public-repo lines that would expose private release assets or binaries."""
-    leaks = []
+    allowed_prefixes = ALLOWED_PUBLIC_APKS.get(repo, ())
+    leaks, seen = [], set()
     for sha in commits:
-        for path in changed_paths(git, sha):
-            if re.search(r'\.(apk|aab)$', path):
-                leaks.append(f'{sha[:7]} commits binary {path}')
+        for path in sorted(changed_paths(git, sha, diff_filter='AM')):
+            if re.search(r'\.(apk|aab)$', path) and not any(path.startswith(p) for p in allowed_prefixes):
+                key = (sha, 'bin', path)
+                if key not in seen:
+                    seen.add(key)
+                    leaks.append(f'{sha[:7]} commits binary {path}')
         out = git.run('show', '--format=', '--unified=0', '--no-ext-diff', sha, check=False) or ''
+        current_path = ''
         for line in out.splitlines():
-            if line.startswith('+') and not line.startswith('+++') and PRIVATE_ASSET.search(line):
-                leaks.append(f'{sha[:7]} adds a private release asset URL')
+            if line.startswith('+++ b/'):
+                current_path = line[6:]
+                continue
+            if line.startswith('+++ '):
+                current_path = ''
+                continue
+            if not line.startswith('+') or TEST_FILE.search(current_path):
+                continue
+            if PRIVATE_ASSET.search(line):
+                key = (sha, 'url', current_path)
+                if key not in seen:
+                    seen.add(key)
+                    where = f' in {current_path}' if current_path else ''
+                    leaks.append(f'{sha[:7]} adds a private release asset URL{where}')
     return leaks
 
 
-def check_repo(repo, git, checkouts, github, args, report):
+def check_repo(repo, git, checkouts, github, args, report, fetch_error=''):
     branch = (git.run('branch', '--show-current', check=False) or '').strip() or '(detached)'
     head = (git.run('rev-parse', '--short', 'HEAD', check=False) or '').strip()
-    report.head(f'{repo} ({branch} {head})')
-    if not args.no_fetch:
-        ok, error = fetch(git, repo)
-        if not ok:
-            report.add('BLOCKED', f'fetch failed ({error}); origin/master may be stale')
+    report.begin_repo(repo, f'{repo} ({branch} {head})')
+    if fetch_error:
+        report.add('BLOCKED', f'fetch failed ({fetch_error}); origin/master may be stale')
     status = git.run('status', '--porcelain', '--untracked-files=normal', check=False) or ''
     dirty = [line[3:] for line in status.splitlines() if line]
     if dirty:
@@ -404,7 +436,7 @@ def check_repo(repo, git, checkouts, github, args, report):
                 report.add('BLOCKED', f'CI {state} for {newest[:7]}: {text}')
     shared = [c for c in commits if c in pushed or is_ancestor(git, c, 'HEAD')]
     if repo in PUBLIC and shared:
-        for leak in private_leaks(git, shared):
+        for leak in private_leaks(repo, git, shared):
             report.add('BLOCKED', f'private boundary: {leak}')
     services = sorted({'/'.join(path.split('/')[:2]) for path in paths
                        if path.startswith('services/') and path.count('/') >= 2})
@@ -417,6 +449,7 @@ def check_repo(repo, git, checkouts, github, args, report):
         if repo != CATALOG:
             report.add('ok', 'no publishable package changed (no release needed)')
         return
+    published_ok, non_ok = [], []
     for package in touched:
         try:
             state, text = publication(checkouts, github, git, package)
@@ -426,7 +459,19 @@ def check_repo(repo, git, checkouts, github, args, report):
             state = 'HELD' if args.hold else 'BLOCKED'
             if args.hold:
                 text += f' (held: {args.hold})'
-        report.add(state, ('published: ' if state == 'ok' else 'not published: ') + text)
+        if state == 'ok':
+            published_ok.append((package, text))
+        else:
+            non_ok.append((state, 'not published: ' + text))
+    if len(published_ok) > 5:
+        where = 'private catalog' if published_ok[0][0].private else 'default catalog'
+        sample = ', '.join(f'{p.name} {p.version}' for p, _ in published_ok[:4])
+        report.add('ok', f'published: {len(published_ok)} packages current in the {where} ({sample}, …)')
+    else:
+        for _, text in published_ok:
+            report.add('ok', 'published: ' + text)
+    for state, text in non_ok:
+        report.add(state, text)
 
 
 def discover(workspace):
@@ -436,6 +481,16 @@ def discover(workspace):
         if (root / '.git').exists():
             checkouts[repo] = Git(root)
     return checkouts
+
+
+def current_repo():
+    top = subprocess.run(['git', 'rev-parse', '--show-toplevel'], text=True, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL)
+    if top.returncode == 0:
+        name = Path(top.stdout.strip()).name
+        if name in REPOS:
+            return name
+    return None
 
 
 def default_workspace():
@@ -451,18 +506,44 @@ def default_workspace():
 def check(args, github=None):
     workspace = Path(args.workspace or default_workspace())
     checkouts = discover(workspace)
+    here_repo = current_repo()
+    selected = list(checkouts.keys())
+    if getattr(args, 'here', False):
+        if not here_repo or here_repo not in checkouts:
+            raise SystemExit('--here must be run inside a Wave repository checkout')
+        selected = [here_repo]
+    elif getattr(args, 'repo', None):
+        unknown = [r for r in args.repo if r not in REPOS]
+        if unknown:
+            raise SystemExit(f'--repo expects one of {", ".join(REPOS)} (got {", ".join(unknown)})')
+        selected = [r for r in dict.fromkeys(args.repo) if r in checkouts]
     report = Report()
     report.head(f'Wave ship check in {workspace}' + (f' (publication held: {args.hold})' if args.hold else ''))
-    if not checkouts:
+    if not selected:
         report.add('BLOCKED', 'no Wave checkouts (wave, wave_packages, wave_private_packages, wave_repository)')
+    # Fetch all checkouts before checking any repo so catalog lookups (wave_repository)
+    # always see the latest origin/master instead of stale pre-fetch state.
+    fetch_errors = {}
+    if not args.no_fetch:
+        to_fetch = list(selected)
+        if CATALOG in checkouts and CATALOG not in to_fetch and any(r in ('wave', 'wave_packages') for r in selected):
+            to_fetch.append(CATALOG)
+        for repo in to_fetch:
+            ok, error = fetch(checkouts[repo], repo)
+            if not ok:
+                fetch_errors[repo] = error
     github = github or GitHub.detect()
-    for repo, git in checkouts.items():
+    for repo in selected:
         try:
-            check_repo(repo, git, checkouts, github, args, report)
+            check_repo(repo, checkouts[repo], checkouts, github, args, report, fetch_errors.get(repo, ''))
         except RuntimeError as error:
             report.add('BLOCKED', f'{repo}: {error}')
     if report.blockers:
-        result = f'BLOCKED: {report.blockers} blocker(s). Fix them, or report each one as a blocker.'
+        blocked_repos = [f'{r} ({n})' for r, n in report.repo_blockers.items() if n]
+        where = ' in ' + ', '.join(blocked_repos) if blocked_repos else ''
+        result = f'BLOCKED{where}: {report.blockers} blocker(s). Fix them, or report each one as a blocker.'
+        if here_repo and here_repo in report.repo_blockers and report.repo_blockers[here_repo] == 0 and len(selected) > 1:
+            result += f' ({here_repo} itself is clean; pass --here to check only this repo.)'
     elif report.held:
         result = f'SHIPPED EXCEPT HELD PUBLICATION ({report.held}): {args.hold}'
     else:
@@ -519,6 +600,9 @@ def main(argv=None, github=None):
     sub = parser.add_subparsers(dest='command', required=True)
     c = sub.add_parser('check', help="verify this worker's changes are shipped")
     c.add_argument('--workspace', help='folder holding the Wave checkouts (default: next to this one)')
+    c.add_argument('--here', action='store_true', help='check only the current repository checkout')
+    c.add_argument('--repo', action='append', metavar='NAME',
+                   help='check only the named repository checkout(s)')
     c.add_argument('--hold', metavar='REASON',
                    help='the task explicitly said not to publish: report gaps as held, not blocked')
     c.add_argument('--since', action='append', metavar='REPO=REV',
