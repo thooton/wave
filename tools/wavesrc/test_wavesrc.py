@@ -351,6 +351,7 @@ class PublishTest(Fixtures):
     def test_module_publish_notes_and_idempotence(self):
         status, output = self.publish()
         self.assertEqual(0, status, output)
+        self.assertEqual(f"{self.source / MODULE}: published messages_improved 1.3\n", output.splitlines(True)[-1])
         data = read_json(self.source / MODULE)
         self.assertEqual("messages_improved", data["id"])
         self.assertEqual("1.3", data["version"])
@@ -399,7 +400,8 @@ class PublishTest(Fixtures):
         self.zip("incorrect_id", "1.3")
         status, output = self.publish()
         self.assertEqual(1, status, output)
-        self.assertIn("static id 'messages_improved' does not match binary id 'incorrect_id'", output)
+        self.assertEqual(f"{self.meta}: static id 'messages_improved' does not match binary id 'incorrect_id'\n",
+                         output)
         self.assertEqual((EXAMPLE / MODULE).read_bytes(), (self.source / MODULE).read_bytes())
 
     def test_publish_checks_result_before_writing(self):
@@ -425,12 +427,16 @@ class PublishTest(Fixtures):
     def test_publish_new_directory_and_safe_names(self):
         self.zip("new_module", "1.0")
         self.mutate(self.meta, lambda p: p.pop("id"))
-        for args in ({"section": "../unsafe"}, {"section": "-system"}):
-            self.assertIn("invalid section name", self.publish(**args)[1])
-        self.assertIn("invalid package folder name", self.publish("--folder", "..", section="another")[1])
+        for section in ("../unsafe", "-system", ""):
+            self.assertEqual((1, f"{self.source}: invalid section name; "
+                                 "use lowercase letters, digits and '-' (not first)\n"),
+                             self.publish("--folder", "..", section=section))
+        self.assertEqual((1, f"{self.source}: invalid package folder name; "
+                             "use lowercase letters, digits and '-' (not first)\n"),
+                         self.publish("--folder", "..", section="another"))
         (self.source / "redirected").symlink_to(self.tmp)
         self.assertIn("expected a directory (not a symlink)", self.publish(section="redirected")[1])
-        self.assertIn("refusing to overwrite another package", self.publish()[1])
+        self.assertIn("refusing to overwrite another package", self.publish("--folder=")[1])
         status, output = self.publish("--folder", "new-module")
         self.assertEqual(0, status, output)
         self.assertTrue((self.source / "system/new-module/package.json").is_file())

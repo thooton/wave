@@ -133,17 +133,12 @@ def write_package(path, manifest, icon):
             os.replace(Path(scratch) / target.name, target)
 
 
-def publish(args, report):
-    root = args.source
-    if not root.is_dir():
-        report.emit(root, "expected a source directory")
-        return
-    if not FOLDER.fullmatch(args.section):
-        report.emit(root, "invalid section name; use lowercase letters, digits and '-' (not first)")
-        return
-    if args.folder and not FOLDER.fullmatch(args.folder):
-        report.emit(root, "invalid package folder name; use lowercase letters, digits and '-' (not first)")
-        return
+def check_folder_name(name, kind):
+    if not FOLDER.fullmatch(name):
+        raise Invalid(f"invalid {kind} name; use lowercase letters, digits and '-' (not first)")
+
+
+def build_manifest(args, report):
     path = args.meta
     try:
         meta = read_json(small_file(path))
@@ -166,27 +161,48 @@ def publish(args, report):
         # Validate the binary identity/version and URL before using them.
         for problem in schema_issues(manifest, SCHEMAS["package.schema.json"], "package.schema.json"):
             report.emit(args.meta, problem)
-        if report.errors:
+        return None if report.errors else manifest
+    except (Invalid, OSError) as exc:
+        report.emit(path, str(exc))
+        return None
+
+
+def encode_manifest(manifest):
+    requires = manifest.get("requires", {})
+    for field in ("sdk", "wave"):
+        if field in requires:
+            requires[field] = int(requires[field])
+    try:
+        return (json.dumps(manifest, indent=2, ensure_ascii=False, default=float, allow_nan=False)
+                + "\n").encode("utf-8")
+    except ValueError as exc:
+        raise Invalid(f"cannot encode static metadata: {exc}") from exc
+
+
+def publish(args, report):
+    root = args.source
+    if not root.is_dir():
+        report.emit(root, "expected a source directory")
+        return
+    path = root
+    try:
+        check_folder_name(args.section, "section")
+        if args.folder:
+            check_folder_name(args.folder, "package folder")
+        manifest = build_manifest(args, report)
+        if manifest is None:
             return
-        path = root
         target = destination(root, args.section, args.folder, manifest)
         path = args.icon
         icon = small_file(path)
         path = args.changes_from
-        manifest["changes"] = changes(path, args.changes_path, meta["name"], target.parent.name, version)
-        requires = manifest.get("requires", {})
-        for field in ("sdk", "wave"):
-            if field in requires:
-                requires[field] = int(requires[field])
-        try:
-            data = (json.dumps(manifest, indent=2, ensure_ascii=False, default=float, allow_nan=False)
-                    + "\n").encode("utf-8")
-        except ValueError as exc:
-            raise Invalid(f"cannot encode static metadata: {exc}") from exc
+        manifest["changes"] = changes(path, args.changes_path, manifest["name"], target.parent.name,
+                                      manifest["version"])
+        data = encode_manifest(manifest)
         lint(root, report, candidate=(target, data, icon))
         if not report.errors:
             path = target
             write_package(path, data, icon)
-            print(f"{path}: published {package_id} {version}")
+            print(f"{path}: published {manifest['id']} {manifest['version']}")
     except (Invalid, OSError) as exc:
         report.emit(path, str(exc))
