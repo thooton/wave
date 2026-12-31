@@ -48,6 +48,9 @@ final class InstallTests {
         check.run("Install: packages", () -> packages(check));
         check.run("Install: engine end to end", () -> engine(check));
         check.run("Install: engine failures", () -> failures(check));
+        check.run("Install: downloads together, installs in turn", () -> parallel(check));
+        check.run("Install: a failed or stopped download among several", () -> parallelFailures(check));
+        check.run("Install: downloads together and free space", () -> parallelSpace(check));
         check.run("Install: engine without root", () -> noRoot(check));
         check.run("Install: ids that can't go in a script fail the step", () -> badIds(check));
     }
@@ -216,9 +219,13 @@ final class InstallTests {
         volatile int failWith;
         /** After a cut, answer 503 from then on, as a server going down would. */
         volatile boolean failAfterCut;
+        /** Called with each request's file name before it is answered; may block. */
+        volatile java.util.function.Consumer<String> onRequest = name -> {};
+        private final java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newCachedThreadPool();
 
         Files2() throws IOException {
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.setExecutor(pool);
             server.createContext("/", this::serve);
             server.start();
         }
@@ -229,6 +236,7 @@ final class InstallTests {
 
         private void serve(HttpExchange ex) throws IOException {
             String name = ex.getRequestURI().getPath().substring(1);
+            onRequest.accept(name);
             byte[] body = files.get(name);
             if (body == null) {
                 ex.sendResponseHeaders(404, -1);
@@ -286,6 +294,7 @@ final class InstallTests {
         @Override
         public void close() {
             server.stop(0);
+            pool.shutdownNow();
         }
     }
 
@@ -702,6 +711,8 @@ final class InstallTests {
         final File downloads;
         final Map<String, long[]> phoneCodes = new HashMap<>();
         boolean otherKey;
+        /** Free space, when a test sets it. */
+        java.util.function.LongSupplier space;
 
         FakePlatform(File downloads) {
             this.downloads = downloads;
@@ -710,7 +721,13 @@ final class InstallTests {
 
         @Override
         public File downloads() {
-            return downloads;
+            if (space == null) return downloads;
+            return new File(downloads.getPath()) {
+                @Override
+                public long getUsableSpace() {
+                    return space.getAsLong();
+                }
+            };
         }
 
         @Override
@@ -853,6 +870,254 @@ final class InstallTests {
             check.ok("finished", e.finished());
             check.ok("the step failed: " + e.items(), !e.succeeded() && e.items().get(0).phase == Engine.Phase.FAILED);
             check.ok("nothing was run", !box.calls().contains("rm -rf"));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Several downloads at once
+    // ------------------------------------------------------------------
+
+    /** Several app updates, a stand-in for Installer, and a log of what happened in order. */
+    private static final class Several implements AutoCloseable, Engine.Apps {
+        final Sandbox box = new Sandbox();
+        final Files2 server = new Files2();
+        final FakePlatform platform;
+        final List<String> log = Collections.synchronizedList(new ArrayList<String>());
+        final Map<String, Plan.Package> offered = new LinkedHashMap<>();
+        final Map<String, Plan.Installed> phone = new LinkedHashMap<>();
+        final List<Plan.Request> asked = new ArrayList<>();
+        final java.util.concurrent.atomic.AtomicInteger installing = new java.util.concurrent.atomic.AtomicInteger();
+        volatile boolean overlapped;
+        Engine engine;
+
+        Several(int apps) throws Exception {
+            platform = new FakePlatform(new File(box.root, "cache/downloads"));
+            for (int i = 1; i <= apps; i++) {
+                String id = "com.p" + i + ".xp3";
+                offered.put(id, serve(server, id, Plan.Kind.APK, "2", apk(id, "2", 2)));
+                phone.put(id, new Plan.Installed(id, Plan.Kind.APK, "1", false));
+                asked.add(new Plan.Request(Plan.Op.INSTALL, id));
+            }
+        }
+
+        /** "com.p3.xp3-2.apk" and "com.p3.xp3" are both "p3". */
+        static String shortName(String name) {
+            return name.split("\\.")[1];
+        }
+
+        Engine make(Engine.Listener listener) throws Exception {
+            engine = new Engine(Plan.make(asked, offered, phone, null, "com.wave.xp3"),
+                new ProcessShell(Arrays.asList(new File(box.root, "no-su").getPath()), null), platform,
+                Receipts.load(new File(box.root, "r.json")), listener, "src", "com.wave.xp3").apps(this);
+            return engine;
+        }
+
+        String phases() {
+            StringBuilder s = new StringBuilder();
+            for (Engine.Item i : engine.items()) s.append(s.length() > 0 ? " " : "").append(i.phase);
+            return s.toString();
+        }
+
+        List<String> logged(String verb) {
+            List<String> out = new ArrayList<>();
+            synchronized (log) {
+                for (String line : log) if (line.startsWith(verb)) out.add(line.substring(verb.length() + 1));
+            }
+            return out;
+        }
+
+        @Override
+        public com.wave.xp3.core.root.PmResult install(File apk, String pkg, boolean self) {
+            if (installing.incrementAndGet() > 1) overlapped = true;
+            for (Engine.Item i : engine.items()) if (i.phase == Engine.Phase.DOWNLOADING) overlapped = true;
+            log.add("install " + shortName(pkg) + (apk.isFile() ? "" : " without a file"));
+            installing.decrementAndGet();
+            return com.wave.xp3.core.root.PmResult.success();
+        }
+
+        @Override
+        public com.wave.xp3.core.root.PmResult uninstall(String pkg) {
+            log.add("remove " + shortName(pkg));
+            phone.remove(pkg);
+            return com.wave.xp3.core.root.PmResult.success();
+        }
+
+        @Override
+        public void close() throws Exception {
+            server.close();
+            box.close();
+        }
+    }
+
+    private static void await(java.util.concurrent.CountDownLatch latch) {
+        try {
+            latch.await(10, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static void parallel(Check check) throws Exception {
+        try (Several s = new Several(5)) {
+            // The first three requests are answered only once all three are here, and in the opposite order.
+            final java.util.concurrent.CountDownLatch three = new java.util.concurrent.CountDownLatch(3);
+            final java.util.concurrent.CountDownLatch[] answered = {new java.util.concurrent.CountDownLatch(1),
+                new java.util.concurrent.CountDownLatch(1)};
+            final boolean[] together = {false};
+            final int[] most = {0};
+            final List<String> said = Collections.synchronizedList(new ArrayList<String>());
+            s.server.onRequest = name -> {
+                String p = Several.shortName(name);
+                s.log.add("get " + p);
+                three.countDown();
+                await(three);
+                if (three.getCount() == 0) together[0] = true;
+                if (p.equals("p1")) await(answered[0]);
+            };
+            s.make(engine -> {
+                int now = 0;
+                for (Engine.Item i : engine.items()) {
+                    if (i.phase == Engine.Phase.DOWNLOADING) now++;
+                    if (i.phase == Engine.Phase.WAITING && "Downloaded".equals(i.message)) {
+                        said.add(i.step.id);
+                        // p1's download ends after every other: the installs still start with it.
+                        if (i.step.id.contains("p5")) answered[0].countDown();
+                    }
+                }
+                most[0] = Math.max(most[0], now);
+            }).run();
+            check.ok("all done: " + s.engine.items(), s.engine.succeeded());
+            check.ok("three requests were open together", together[0]);
+            check.same("three at a time at most", 3, most[0]);
+            check.same("each fetched once", 5, s.logged("get").size());
+            check.same("installed in the plan's order", "[p1, p2, p3, p4, p5]", s.logged("install").toString());
+            check.same("after every download", "[install p1, install p2, install p3, install p4, install p5]",
+                s.log.subList(5, 10).toString());
+            check.ok("one install at a time, none during a download", !s.overlapped);
+            check.ok("a finished download says it waits", said.contains("com.p5.xp3"));
+            check.same("no message left over", null, s.engine.items().get(4).message);
+            check.ok("nothing left", s.platform.downloads.listFiles().length == 0);
+        }
+
+        // Android emptied the cache between the downloads and an install: fetched again in its turn.
+        try (Several s = new Several(3)) {
+            s.server.onRequest = name -> s.log.add("get " + Several.shortName(name));
+            s.make(engine -> {
+                if (engine.items().get(0).phase != Engine.Phase.INSTALLING) return;
+                for (File f : s.platform.downloads.listFiles()) if (f.getName().contains("p2")) f.delete();
+            }).run();
+            check.ok("done all the same: " + s.engine.items(), s.engine.succeeded());
+            check.same("in order, with its file", "[p1, p2, p3]", s.logged("install").toString());
+            check.same("only that one again", 4, s.logged("get").size());
+        }
+    }
+
+    private static void parallelFailures(Check check) throws Exception {
+        // p3 fails while p4 downloads: p1 and p2 install, p4 is cancelled and p5, p6 never asked for.
+        try (Several s = new Several(6)) {
+            s.server.files.put("com.p3.xp3-2.apk", apk("com.p3.xp3", "2", 9));
+            // Big enough to still be arriving when p3 fails.
+            byte[] big = bytes(3000000, 4);
+            s.offered.put("com.p4.xp3", serve(s.server, "com.p4.xp3", Plan.Kind.APK, "2", big));
+            final java.util.concurrent.CountDownLatch failed = new java.util.concurrent.CountDownLatch(1);
+            final java.util.concurrent.CountDownLatch fourth = new java.util.concurrent.CountDownLatch(1);
+            s.server.onRequest = name -> {
+                String p = Several.shortName(name);
+                s.log.add("get " + p);
+                if (p.equals("p3")) await(fourth);
+                if (p.equals("p4")) {
+                    fourth.countDown();
+                    await(failed);
+                }
+                // Holds a thread of the pool, so p5 is still waiting for one.
+                if (p.equals("p2")) await(failed);
+            };
+            s.make(engine -> {
+                if (engine.items().get(2).phase == Engine.Phase.FAILED) failed.countDown();
+            }).run();
+            check.same("before it installed, after it skipped", "DONE DONE FAILED SKIPPED SKIPPED SKIPPED", s.phases());
+            check.same("only those installed", "[p1, p2]", s.logged("install").toString());
+            check.ok("it says why", s.engine.items().get(2).message.contains("checksum is different"));
+            for (int i = 3; i < 6; i++) {
+                check.same("the skipped say why", "Wave skipped this change because com.p3.xp3 failed.",
+                    s.engine.items().get(i).message);
+                check.same("no percent left", -1, s.engine.items().get(i).percent);
+            }
+            check.ok("nothing after it is fetched: " + s.logged("get"), !s.logged("get").contains("p5") && !s.logged("get").contains("p6"));
+            check.same("no receipt for them", 2, Receipts.load(new File(s.box.root, "r.json")).all().size());
+            check.ok("nothing left", s.platform.downloads.listFiles().length == 0);
+        }
+
+        // Two fail, the later one first: both say so, and nothing from the first on installs.
+        try (Several s = new Several(4)) {
+            s.server.files.remove("com.p2.xp3-2.apk");
+            s.server.files.remove("com.p3.xp3-2.apk");
+            final java.util.concurrent.CountDownLatch third = new java.util.concurrent.CountDownLatch(1);
+            s.server.onRequest = name -> {
+                if (name.contains("p2")) await(third);
+            };
+            s.make(engine -> {
+                if (engine.items().get(2).phase == Engine.Phase.FAILED) third.countDown();
+            }).run();
+            check.same("both failed", "DONE FAILED FAILED SKIPPED", s.phases());
+            check.same("only the first installed", "[p1]", s.logged("install").toString());
+        }
+
+        // Stopped with one downloaded and two on their way: none installs, and stopping isn't a failure.
+        try (Several s = new Several(4)) {
+            final java.util.concurrent.CountDownLatch stopped = new java.util.concurrent.CountDownLatch(1);
+            s.server.onRequest = name -> {
+                if (!name.contains("p1")) await(stopped);
+            };
+            s.make(engine -> {
+                if ("Downloaded".equals(engine.items().get(0).message)) {
+                    engine.stop();
+                    stopped.countDown();
+                }
+            }).run();
+            check.same("nothing done", "SKIPPED SKIPPED SKIPPED SKIPPED", s.phases());
+            check.same("nothing installed", "[]", s.logged("install").toString());
+            for (Engine.Item i : s.engine.items()) check.same("says stopped", "Stopped.", i.message);
+            check.ok("not a success", s.engine.finished() && !s.engine.succeeded());
+            check.ok("nothing left", s.platform.downloads.listFiles().length == 0);
+        }
+    }
+
+    private static void parallelSpace(Check check) throws Exception {
+        // Room to download and install two of these together, not three.
+        try (Several s = new Several(5)) {
+            final long[] free = {0};
+            for (Plan.Package p : s.offered.values()) free[0] = Math.max(free[0], p.size * 6);
+            free[0] += 4L * 1024 * 1024;
+            s.platform.space = () -> free[0];
+            s.server.onRequest = name -> s.log.add("get " + Several.shortName(name));
+            s.make(null).run();
+            check.ok("all done: " + s.engine.items(), s.engine.succeeded());
+            List<String> rounds = new ArrayList<>();
+            for (int[] r : new int[][] {{0, 2}, {4, 6}}) {
+                List<String> gets = new ArrayList<>(s.log.subList(r[0], r[1]));
+                Collections.sort(gets);
+                rounds.addAll(gets);
+            }
+            check.same("two by two", "[get p1, get p2, get p3, get p4]", rounds.toString());
+            check.same("each round installs before the next", "[install p1, install p2, install p3, install p4, get p5, install p5]",
+                Arrays.asList(s.log.get(2), s.log.get(3), s.log.get(6), s.log.get(7), s.log.get(8), s.log.get(9)).toString());
+        }
+        // Hardly any: one at a time, as many as there are, and Download's own check has the last word.
+        try (Several s = new Several(3)) {
+            s.platform.space = () -> 1L;
+            s.server.onRequest = name -> s.log.add("get " + Several.shortName(name));
+            s.make(null).run();
+            check.same("in turn", "[get p1, install p1, get p2, install p2, get p3, install p3]", s.log.toString());
+        }
+        // A removal that makes room comes before the download that needs it.
+        try (Several s = new Several(2)) {
+            s.phone.put("com.old.xp3", new Plan.Installed("com.old.xp3", Plan.Kind.APK, "1", false));
+            s.asked.add(0, new Plan.Request(Plan.Op.REMOVE, "com.old.xp3"));
+            s.server.onRequest = name -> s.log.add("get " + Several.shortName(name));
+            s.make(null).run();
+            check.same("removed first", "remove old", s.log.get(0));
+            check.same("then installed", "[p1, p2]", s.logged("install").toString());
         }
     }
 

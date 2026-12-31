@@ -11,22 +11,30 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 /**
- * Carries out a {@link Plan} through root, one step at a time, and says how
- * it is going (design section 4, "Doing things"). Plain Java: the phone
- * comes in through {@link Shell} (the `su` shell) and {@link Platform}
- * (what only Android can read), so the whole state machine runs on a
- * desktop JVM against a fake `su`.
+ * Carries out a {@link Plan} through root, and says how it is going (design
+ * section 4, "Doing things"). Plain Java: the phone comes in through
+ * {@link Shell} (the `su` shell) and {@link Platform} (what only Android can
+ * read), so the whole state machine runs on a desktop JVM against a fake
+ * `su`.
  *
- * For each step: download to the cache, check size and SHA-256, check the
- * file is what the manifest says, install or remove through root, record
- * the receipt, delete the download. A module also goes on the boot
+ * Downloads go to the cache first, up to {@link #PARALLEL} at once, each
+ * checked for size and SHA-256. When they have all ended, the steps run one
+ * at a time in the plan's order: check the file is what the manifest says,
+ * install or remove through root, record the receipt, delete the download.
+ * When the phone hasn't room for every download together, the plan goes in
+ * rounds of as many as fit ({@link #download}). A module also goes on the boot
  * watchdog's pending list, and before the first module the watchdog's own
  * scripts are put in place if the phone's are missing or older. Wave's own
  * update is always the last step and runs detached (Android stops Wave to
  * replace it). The first failure stops the run: what is left is reported as
- * not done, since later steps may depend on the failed one.
+ * not done, since later steps may depend on the failed one. A failed download
+ * is its step's failure, so the steps before it still run, and the downloads
+ * after it stop at once.
  */
 public final class Engine {
 
@@ -103,12 +111,20 @@ public final class Engine {
     }
 
     public interface Listener {
-        /** Something changed; called on the engine's thread. */
+        /** Something changed; called on the engine's or a download's thread, one call at a time. */
         void changed(Engine engine);
     }
 
     public static final long QUICK_MS = 30000;
     public static final long INSTALL_MS = 5 * 60000;
+    /** Downloads at once: enough to fill the phone's connection, few enough for its memory. */
+    static final int PARALLEL = 3;
+    /**
+     * Free space a round of several downloads needs, times their size: the
+     * files themselves, and what installing them writes (Android's copy and
+     * its compiled code, or an unpacked module) while the rest still wait.
+     */
+    static final int ROOM = 3;
 
     private final Shell shell;
     private final Platform platform;
@@ -123,6 +139,8 @@ public final class Engine {
     private volatile boolean rebootNeeded;
     private volatile boolean selfUpdating;
     private volatile String watchdogNote;
+    /** The first step in the plan whose download failed; nothing after it is worth fetching. Guarded by this. */
+    private int failedDownload = Integer.MAX_VALUE;
 
     /**
      * `source` is recorded in the receipts of packages whose own
@@ -153,7 +171,7 @@ public final class Engine {
         return Collections.unmodifiableList(items);
     }
 
-    /** Stops after the current download or script. */
+    /** Stops the downloads, or after the current script; what isn't installed by then won't be. */
     public void stop() {
         stop = true;
     }
@@ -182,15 +200,18 @@ public final class Engine {
         try {
             Item failed = prepareModules();
             if (failed != null) {
-                skipRest("Wave skipped this change because " + failed.step.name + " failed.");
+                skipRest(because(failed));
             } else {
-                for (Item item : items) {
+                int downloaded = 0; // The steps before this one have been through download().
+                for (int i = 0; i < items.size(); i++) {
+                    if (i == downloaded && !stop) downloaded = download(i);
                     if (stop) {
                         skipRest("Stopped.");
                         break;
                     }
-                    if (!step(item)) {
-                        skipRest("Wave skipped this change because " + item.step.name + " failed.");
+                    Item item = items.get(i);
+                    if (item.phase == Phase.FAILED || !step(item)) {
+                        skipRest(because(item));
                         break;
                     }
                 }
@@ -200,6 +221,112 @@ public final class Engine {
             finished = true;
             changed();
         }
+    }
+
+    private static String because(Item failed) {
+        return "Wave skipped this change because " + failed.step.name + " failed.";
+    }
+
+    /**
+     * Downloads for the steps from `from`, several at once, and returns the
+     * step the next round starts at. Returns only when every download here has
+     * ended, so nothing is written while free space is counted or a package
+     * installs. The first always goes, with Download's own check, as it would
+     * alone; more join it, in order, while there is {@link #ROOM} for all.
+     */
+    private int download(int from) {
+        // A removal first: what it frees may be what the next download needs.
+        if (items.get(from).step.op == Plan.Op.REMOVE) return from + 1;
+        long free = platform.downloads().getUsableSpace();
+        long total = 0;
+        List<Integer> round = new ArrayList<>();
+        int to = from;
+        for (; to < items.size(); to++) {
+            Plan.Step s = items.get(to).step;
+            if (s.op == Plan.Op.REMOVE) continue;
+            // An absurd size is Download's to refuse; bounded here so the sum can't overflow.
+            total += Math.max(0, Math.min(s.pkg.size, Download.MAX));
+            if (!round.isEmpty() && total * ROOM + Download.SPARE > free) break;
+            round.add(to);
+        }
+        ExecutorService pool = Executors.newFixedThreadPool(Math.min(PARALLEL, round.size()),
+            task -> new Thread(task, "wave-download"));
+        for (int index : round) pool.execute(() -> download(items.get(index), index));
+        pool.shutdown();
+        boolean interrupted = false;
+        for (boolean ended = false; !ended; ) {
+            try {
+                ended = pool.awaitTermination(1, TimeUnit.HOURS);
+            } catch (InterruptedException e) {
+                interrupted = true;
+                stop = true;
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt();
+        return to;
+    }
+
+    /** One download, on its own thread; however it ends, the item says so. */
+    private void download(Item item, int index) {
+        String problem = null;
+        try {
+            if (!unwanted(index)) fetch(item, () -> unwanted(index));
+        } catch (IOException e) {
+            problem = message(e);
+        } catch (RuntimeException e) {
+            problem = "An unknown error occurred.";
+        }
+        synchronized (this) {
+            item.percent = -1;
+            if (unwanted(index)) {
+                // Cancelled, whatever it had come to; only a real failure is shown as one.
+                item.message = stop ? "Stopped." : because(items.get(failedDownload));
+                item.phase = Phase.SKIPPED;
+            } else if (problem != null) {
+                failDownload(item, index, problem);
+                return;
+            } else {
+                item.message = "Downloaded";
+                item.phase = Phase.WAITING;
+            }
+            changed();
+        }
+    }
+
+    private synchronized boolean unwanted(int index) {
+        return stop || failedDownload < index;
+    }
+
+    /** Fails the step and skips the ones after it now, so the screen doesn't show them waiting. Holds the lock. */
+    private void failDownload(Item item, int index, String why) {
+        failedDownload = index; // Below any earlier one, or this would have been unwanted.
+        for (Item later : items.subList(index + 1, items.size())) {
+            if (later.phase == Phase.WAITING) {
+                later.message = because(item);
+                later.phase = Phase.SKIPPED;
+            }
+        }
+        fail(item, why);
+    }
+
+    private void fetch(Item item, Download.Cancel cancel) throws IOException {
+        Plan.Package p = item.step.pkg;
+        item.percent = 0;
+        item.phase = Phase.DOWNLOADING;
+        changed();
+        Download.fetch(p.url, p.size, p.sha256, file(item.step), (done, total) -> {
+            int percent = total > 0 ? (int) (done * 100 / total) : -1;
+            if (percent != item.percent) {
+                item.percent = percent;
+                changed();
+            }
+        }, cancel, p.credential);
+    }
+
+    /** Where a step's download goes. The @ is in no id or version, so no two steps share a file. */
+    private File file(Plan.Step s) {
+        return new File(platform.downloads(), safe(s.id) + "@" + safe(s.pkg.version)
+            + (s.kind == Plan.Kind.APK ? ".apk" : ".zip"));
     }
 
     /**
@@ -245,9 +372,9 @@ public final class Engine {
     }
 
     private boolean fail(Item item, String why) {
-        item.phase = Phase.FAILED;
         item.message = why;
         item.percent = -1;
+        item.phase = Phase.FAILED;
         changed();
         return false;
     }
@@ -268,8 +395,13 @@ public final class Engine {
             if (s.op == Plan.Op.REMOVE) return remove(item);
             return install(item);
         } catch (Download.Stopped e) {
+            // Cancelled, not failed: the run's own check skips the rest the same way.
             stop = true;
-            return fail(item, "Stopped.");
+            item.message = "Stopped.";
+            item.percent = -1;
+            item.phase = Phase.SKIPPED;
+            changed();
+            return true;
         } catch (IOException e) {
             return fail(item, message(e));
         } catch (IllegalArgumentException e) {
@@ -310,19 +442,11 @@ public final class Engine {
     private boolean install(final Item item) throws IOException {
         Plan.Step s = item.step;
         Plan.Package p = s.pkg;
-        String extension = s.kind == Plan.Kind.APK ? ".apk" : ".zip";
-        File file = new File(platform.downloads(), safe(s.id) + "-" + safe(p.version) + extension);
+        File file = file(s);
         try {
-            item.phase = Phase.DOWNLOADING;
-            item.percent = 0;
-            changed();
-            Download.fetch(p.url, p.size, p.sha256, file, (done, total) -> {
-                int percent = total > 0 ? (int) (done * 100 / total) : -1;
-                if (percent != item.percent) {
-                    item.percent = percent;
-                    changed();
-                }
-            }, () -> stop, p.credential);
+            // Android may empty the cache while a download waits its turn: then it is fetched again.
+            if (file.length() != p.size) fetch(item, () -> stop);
+            item.message = null;
             item.phase = Phase.CHECKING;
             item.percent = -1;
             changed();
@@ -444,7 +568,7 @@ public final class Engine {
         return watchdogNote;
     }
 
-    private void changed() {
+    private synchronized void changed() {
         if (listener != null) listener.changed(this);
     }
 

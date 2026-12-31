@@ -326,26 +326,34 @@ public final class FakeWaveData implements WaveData {
                 int t = tick[0]++;
                 List<QueueItem> rows = new ArrayList<>();
                 boolean finished = true;
+                // As the engine: three downloads at a time, then the changes one by one.
+                int installs = (items.size() + 2) / 3 * 4;
+                int failed = -1;
                 for (int i = 0; i < items.size(); i++) {
                     PlanItem item = items.get(i);
-                    int start = i * 6;
+                    int download = i / 3 * 4;
+                    int start = installs + i * 2;
                     Step s;
                     int pct = -1;
                     String text = null;
-                    if (t < start) {
-                        s = Step.WAITING;
-                        text = item.action == Action.REMOVE ? "To remove" : "Waiting";
-                        finished = false;
-                    } else if (t < start + 4 && item.action != Action.REMOVE) {
-                        s = Step.DOWNLOADING;
-                        pct = (t - start) * 25 + 10;
-                        finished = false;
-                    } else if (t < start + 6) {
-                        s = item.action == Action.REMOVE ? Step.REMOVING : Step.INSTALLING;
-                        finished = false;
-                    } else if (item.pkg.id.equals("com.mail.xp3")) {
+                    if (failed >= 0) {
+                        s = Step.SKIPPED;
+                        text = "Wave skipped this change because " + items.get(failed).pkg.name + " failed.";
+                    } else if (t >= download + 4 && item.pkg.id.equals("com.mail.xp3") && item.action != Action.REMOVE) {
                         s = Step.FAILED;
                         text = "Not installed";
+                        failed = i;
+                    } else if (t >= download && t < download + 4 && item.action != Action.REMOVE) {
+                        s = Step.DOWNLOADING;
+                        pct = (t - download) * 25 + 10;
+                        finished = false;
+                    } else if (t < start) {
+                        s = Step.WAITING;
+                        text = item.action == Action.REMOVE ? "To remove" : t < download ? "Waiting" : "Downloaded";
+                        finished = false;
+                    } else if (t < start + 2) {
+                        s = item.action == Action.REMOVE ? Step.REMOVING : Step.INSTALLING;
+                        finished = false;
                     } else {
                         s = Step.DONE;
                         text = item.action == Action.REMOVE ? "Removed" : item.action == Action.UPDATE ? "Updated to " + item.pkg.version

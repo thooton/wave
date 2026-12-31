@@ -632,6 +632,8 @@ public final class AppSelfTest {
         check.same("skipped", "Skipped", Pages.queueLine(step(WaveData.Step.SKIPPED, null, 0, 0, 0), false).text);
         line = Pages.queueLine(step(WaveData.Step.WAITING, null, 0, 0, 0), false);
         check.ok("waiting: dim, spinner", line.text.equals("Waiting") && line.dim && line.right == Pages.Right.SPINNER);
+        line = Pages.queueLine(step(WaveData.Step.WAITING, "Downloaded", 0, 4_107_233, -1), false);
+        check.ok("downloaded, waiting for its turn", line.text.equals("Downloaded") && line.dim);
         check.same("waiting on a finished queue loses its spinner", Pages.Right.NONE, Pages.queueLine(step(WaveData.Step.WAITING, null, 0, 0, 0), true).right);
         line = Pages.queueLine(step(WaveData.Step.DOWNLOADING, null, 500_000, 4_107_233, 12), false);
         check.same("downloading", "Downloading, 0.5 of 4.1 MB", line.text);
@@ -649,6 +651,17 @@ public final class AppSelfTest {
         check.same("failure title", "Wave couldn't install Weather", Pages.failureTitle(new QueueItem(weather, WaveData.Step.FAILED, 0, 0, 0, "Installing", "x")));
         check.same("failure title of a removal", "Wave couldn't remove Weather", Pages.failureTitle(new QueueItem(weather, WaveData.Step.FAILED, 0, 0, 0, "Removing the module", "x")));
         check.same("failure message", "Disk full.", Pages.failureMessage(new QueueItem(weather, WaveData.Step.FAILED, 0, 0, 0, null, "Disk full.")));
+        QueueItem noNet = new QueueItem(weather, WaveData.Step.FAILED, 0, 0, 0, null, "No connection.");
+        QueueItem noNet2 = new QueueItem(a, WaveData.Step.FAILED, 0, 0, 0, null, "No connection.");
+        QueueItem full = new QueueItem(a, WaveData.Step.FAILED, 0, 0, 0, null, "Disk full.");
+        check.same("no alert while others still install", 0, Pages.failures(new QueueView(Arrays.asList(noNet), false, false)).size());
+        check.same("then one for every failure", 2, Pages.failures(new QueueView(Arrays.asList(noNet,
+            step(WaveData.Step.DONE, null, 0, 0, 0), full, step(WaveData.Step.SKIPPED, null, 0, 0, 0)), true, false)).size());
+        check.same("one failure: as itself", "Wave couldn't install Weather", Pages.failureTitle(Arrays.asList(noNet)));
+        check.same("and its message", "No connection.", Pages.failureMessage(Arrays.asList(noNet)));
+        check.same("several", "2 changes failed", Pages.failureTitle(Arrays.asList(noNet, full)));
+        check.same("a shared reason once", "Weather, " + A + ": No connection.", Pages.failureMessage(Arrays.asList(noNet, noNet2)));
+        check.same("else each its own", "Weather: No connection.\n\n" + A + ": Disk full.", Pages.failureMessage(Arrays.asList(noNet, full)));
         check.same("failure without a message", "An unknown error occurred.", Pages.failureMessage(new QueueItem(weather, WaveData.Step.FAILED, 0, 0, 0, null, null)));
     }
 

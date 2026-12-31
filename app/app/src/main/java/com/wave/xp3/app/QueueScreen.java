@@ -11,7 +11,6 @@ import android.widget.TextView;
 import com.wave.xp3.data.WaveData;
 import com.wave.xp3.data.WaveData.QueueItem;
 
-import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -30,7 +29,7 @@ final class QueueScreen extends Screen {
     private TextView[] buttons;
     private boolean finished;
     private boolean started;
-    private final List<String> failuresShown = new ArrayList<>();
+    private boolean failuresShown;
 
     /** The last run's finished queue, still in the snapshot until the new run's first news. */
     private final String stale;
@@ -97,15 +96,14 @@ final class QueueScreen extends Screen {
         }
         if (q.finished && !finished) showFoot(true, q.needsReboot);
         finished = q.finished;
-        for (QueueItem item : q.items) {
-            if (item.step == WaveData.Step.FAILED && !failuresShown.contains(item.pkg.id)) {
-                failuresShown.add(item.pkg.id);
-                new AlertDialog.Builder(app)
-                    .setTitle(Pages.failureTitle(item))
-                    .setMessage(Pages.failureMessage(item))
-                    .setPositiveButton("OK", null)
-                    .show();
-            }
+        List<QueueItem> failed = Pages.failures(q);
+        if (!failed.isEmpty() && !failuresShown) {
+            failuresShown = true;
+            new AlertDialog.Builder(app)
+                .setTitle(Pages.failureTitle(failed))
+                .setMessage(Pages.failureMessage(failed))
+                .setPositiveButton("OK", null)
+                .show();
         }
     }
 

@@ -596,4 +596,28 @@ final class Pages {
     static String failureMessage(WaveData.QueueItem item) {
         return item.failure != null ? item.failure : "An unknown error occurred.";
     }
+
+    /** What failed in a finished run, for one alert: several downloads can fail together, and each alert would need its own OK. */
+    static List<WaveData.QueueItem> failures(WaveData.QueueView q) {
+        List<WaveData.QueueItem> out = new ArrayList<>();
+        if (q.finished) for (WaveData.QueueItem item : q.items) if (item.step == WaveData.Step.FAILED) out.add(item);
+        return out;
+    }
+
+    static String failureTitle(List<WaveData.QueueItem> failed) {
+        return failed.size() == 1 ? failureTitle(failed.get(0)) : failed.size() + " changes failed";
+    }
+
+    /** One reason once, whoever shares it (no connection, no space); else each package with its own. */
+    static String failureMessage(List<WaveData.QueueItem> failed) {
+        StringBuilder names = new StringBuilder(), each = new StringBuilder();
+        boolean same = true;
+        for (WaveData.QueueItem item : failed) {
+            same &= failureMessage(item).equals(failureMessage(failed.get(0)));
+            names.append(names.length() == 0 ? "" : ", ").append(item.pkg.name);
+            each.append(each.length() == 0 ? "" : "\n\n").append(item.pkg.name).append(": ").append(failureMessage(item));
+        }
+        if (failed.size() == 1) return failureMessage(failed.get(0));
+        return same ? names + ": " + failureMessage(failed.get(0)) : each.toString();
+    }
 }

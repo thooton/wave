@@ -17,6 +17,7 @@ import com.wave.xp3.core.install.Receipts;
 import java.io.File;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Runs one plan at a time through the {@link Engine}, in a foreground
@@ -115,7 +116,10 @@ public final class EngineService extends Service {
     }
 
     private long lastNotified;
+    /** An update is on its way to the main thread, which reads the engine as it is by then: one at a time is enough. */
+    private final AtomicBoolean telling = new AtomicBoolean();
 
+    /** On the engine's or a download's thread, one call at a time. */
     private void changed(final Engine engine) {
         long now = System.currentTimeMillis();
         if (now - lastNotified > 1000 || engine.finished()) {
@@ -123,13 +127,18 @@ public final class EngineService extends Service {
             String text = describe(engine);
             getSystemService(NotificationManager.class).notify(NOTIFICATION, notification(text));
         }
+        if (!telling.compareAndSet(false, true)) return;
         MAIN.post(() -> {
+            telling.set(false);
             for (Listener l : LISTENERS) l.changed(engine);
         });
     }
 
-    /** One line for the notification: the step under way. */
+    /** One line for the notification: the step under way, or how many downloads are. */
     static String describe(Engine engine) {
+        int downloading = 0;
+        for (Engine.Item i : engine.items()) if (i.phase == Engine.Phase.DOWNLOADING) downloading++;
+        if (downloading > 1) return "Downloading " + downloading + " packages";
         for (Engine.Item i : engine.items()) {
             switch (i.phase) {
                 case PREPARING: return "Preparing " + i.step.name;

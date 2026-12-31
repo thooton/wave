@@ -95,8 +95,9 @@ and gaps are not focus stops.
   open Confirm for the queue; **Clear Queue** empties it. Starting a plan
   empties the queue; it is kept while Wave is closed.
 - **Installing / Done**: no tab bar. Show each package's progress (download
-  ring, spinner, success tick or failure alert). Back while working sends Wave
-  to the background. End with Done or, if a reboot is needed, Later and Reboot
+  ring, spinner, success tick or failure alert); one that has its download and
+  waits for its turn says **Downloaded**. When the run ends, one alert covers
+  everything that failed. Back while working sends Wave to the background. End with Done or, if a reboot is needed, Later and Reboot
   Now. A mod the watchdog disabled is an alert on launch with OK and Remove It.
 
 ## Catalog and install rules
@@ -123,6 +124,13 @@ and gaps are not focus stops.
   Installer; module plans require approved root. Confirm only the latest
   preview for the current index and inventory. `EngineService` owns the queue
   independently of the open screen.
+- Up to three packages download at once, into Wave's cache on internal storage.
+  Installs and removals start once those downloads have ended, and run one at a
+  time in the plan's order. Several downloads share a round only while three
+  times their total size is free; otherwise the plan takes several rounds, and
+  a package alone needs only its own size and 4 MB. A download that failed or
+  was cancelled is never installed: the changes before it still go ahead, the
+  downloads after it stop, and what is left is skipped with the reason.
 
 ## Debug fixtures
 
